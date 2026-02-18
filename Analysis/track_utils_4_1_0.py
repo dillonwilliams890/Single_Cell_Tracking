@@ -18,6 +18,7 @@ import scipy.interpolate as interp
 from scipy.ndimage import interpolation
 from scipy.signal import find_peaks
 from scipy.ndimage import uniform_filter1d
+from scipy.signal import savgol_filter
 from PIL import Image
 import random
 import shutil
@@ -34,7 +35,17 @@ import glob
 from PIL import Image
 from natsort import natsorted
 from scipy.ndimage.morphology import binary_dilation
-
+from scipy.interpolate import UnivariateSpline, Akima1DInterpolator, PchipInterpolator
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Dense, Dropout, Activation, Flatten, Conv2D, MaxPooling2D
+from PIL import Image
+from tensorflow.keras.applications import ResNet50
+from keras.applications.resnet50 import preprocess_input
+from tensorflow.keras.layers import Dense, Flatten, GlobalAveragePooling2D, BatchNormalization, Rescaling
+from sklearn.metrics import confusion_matrix, classification_report
+import pathlib
+from tensorflow.keras.optimizers import Adam
+from CNN_utils_2 import *
 
 #A few fit functions
 def sigmoid(x, L ,x0, k, b):
@@ -51,6 +62,17 @@ def exponential(x,P,Yo,k):
 
 def piecewise_exponential(x, x0, P, Yo, k):
     return np.piecewise(x, [x < x0, x>=x0], [lambda x:Yo, lambda x:P + ( Yo - P ) * np.exp( -k * (x-x0))])
+
+def piecewise_double_exponential(x, x0, Po, Yo, ko, x1, P1, k1):
+    conds = [(x > 0) & (x < x0), (x > x0) & (x < x1),  x > x1]
+    funcs = [lambda x:Yo, lambda x:Po + ( Yo - Po ) * np.exp( -ko * (x-x0)), 
+                 lambda x:P1 + ( Po - P1 ) * np.exp( -k1 * (x-x1))]
+    return np.piecewise(x, conds, funcs)
+
+def stretch_func(arr, length=1):
+    repetitions = np.round(np.linspace(0,length,arr.shape[0]+1))[1:] - np.round(np.linspace(0,length,arr.shape[0]+1))[:-1]
+    repeated = np.repeat(arr, repetitions.astype(np.uint8))
+    return repeated
 
 #Load the BL file
 def getBL(): 
@@ -118,46 +140,6 @@ def padding(array, xx, yy):
         padded=(np.zeros([81,81]))
     return padded
 
-def euler(pt,pt_old): #This function is used to check if a cell found in a frame is close to the cell in the previous frame, to avoid getting different cells
-    # print(len(pt))
-    x_old=pt_old[0]; y_old=pt_old[1]
-    if len(pt)==2:
-        dist1 = math.hypot(x_old - pt[0][0], y_old - pt[0][1])
-        dist2 = math.hypot(x_old - pt[1][0], y_old - pt[1][1])
-        dist=[dist1,dist2]
-        if np.argmin(dist)==0:
-            point=pt[0]
-        elif np.argmin(dist)==1:
-            point=pt[1] 
-    elif len(pt)==3:
-        dist1 = math.hypot(x_old - pt[0][0], y_old - pt[0][1])
-        dist2 = math.hypot(x_old - pt[1][0], y_old - pt[1][1])
-        dist3 = math.hypot(x_old - pt[2][0], y_old - pt[2][1])
-        dist=[dist1,dist2, dist3]
-        if np.argmin(dist)==0:
-            point=pt[0]
-        elif np.argmin(dist)==1:
-            point=pt[1] 
-        elif np.argmin(dist)==2:
-            point=pt[2]
-    elif len(pt)==4:
-        dist1 = math.hypot(x_old - pt[0][0], y_old - pt[0][1])
-        dist2 = math.hypot(x_old - pt[1][0], y_old - pt[1][1])
-        dist3 = math.hypot(x_old - pt[2][0], y_old - pt[2][1])
-        dist4 = math.hypot(x_old - pt[3][0], y_old - pt[3][1])
-        dist=[dist1,dist2, dist3, dist4]
-        if np.argmin(dist)==0:
-            point=pt[0]
-        elif np.argmin(dist)==1:
-            point=pt[1] 
-        elif np.argmin(dist)==2:
-            point=pt[2]
-        elif np.argmin(dist)==3:
-            point=pt[3]  
-    else:
-        point=pt_old
-    # print(pt)
-    return point
 
 def euler(pt,pt_old): #This function is used to check if a cell found in a frame is close to the cell in the previous frame, to avoid getting different cells
     x_old=pt_old[0]; y_old=pt_old[1]
@@ -222,6 +204,36 @@ def find_cell_x(frame, pt_old):
         found=False
     ptx=pt[0]; pty=pt[1]
     return ptx, pty, found 
+
+def find_gas(current_frame, medi):
+
+    hp = medi-current_frame 
+    gas = hp>2
+    
+    return gas 
+
+def gas_chunks(gasses):
+    chunks = []
+    current = None
+
+    for i, val in enumerate(gasses):
+        if val:
+            if current is None:
+                current = i
+        else:
+            if current is not None:
+                length = i - current
+                if 10 < length < 100:
+                    chunks.append((current, i - 1))
+                current = None
+
+    # Check last chunk if list ends with True
+    if current is not None:
+        length = len(gasses) - current
+        if 10 < length < 100:
+            chunks.append((current, len(gasses) - 1))
+
+    return chunks
 
 def mass(Hb):
     parea=(6.9/20)**2; 
@@ -289,6 +301,7 @@ def segment(frames,x_old, y_old,BL):
         b=[L2,L1]
         frame=[L2,L1,R2,R1]
     frame=bleed(frame,BL)
+    med=np.mean(frame[0])
     top = [np.mean(-np.partition(-(frame[2].flatten()), 10)[:10]),np.mean(-np.partition(-(frame[3].flatten()), 10)[:10])]
     xpt430, ypt430, found430=find_cell_x(frame[0],[x_old,y_old])
     xpt410, ypt410, found410=find_cell_x(frame[1],[x_old,y_old])
@@ -308,7 +321,7 @@ def segment(frames,x_old, y_old,BL):
         y410=15
 
     frames=[b430[int(y430)-15:int(y430)+15, :],b410[int(y410)-15:int(y410)+15, :],r430[int(y430)-15:int(y430)+15, :],r410[int(y410)-15:int(y410)+15, :]]
-    return frames, top, pt430, pt410, found430, found410
+    return frames, top, pt430, pt410, found430, found410, med
 
 def masking(cell):
     cell = (255*cell).astype(np.uint8)
@@ -319,10 +332,10 @@ def masking(cell):
 
     return closing
 
-def center(cell, mask):
+def center(cell, mask): # Takes in an image of the cell and the binary mask fo the cell
     contours, hierarchy = cv.findContours(mask, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
-    im_pad=np.zeros((81,81))
-    mask_pad=np.zeros((81,81))
+    im_pad=np.zeros((81,81)) # final size of image
+    mask_pad=np.zeros((81,81)) # final size of mask
     out = np.zeros_like(mask)
 
     if len(contours)>0:
@@ -436,6 +449,8 @@ def main_run(video):
     y=[0]*10
     I430=[]
     I410=[]
+    gas=[]
+    med=[]
     while i<len(video):
         # print(i)
         frame1=video[i][0:2]
@@ -446,7 +461,8 @@ def main_run(video):
         for frame in frames:
             x_old=np.mean(x[-9:])
             y_old=np.mean(y[-9:])
-            frame, top, pt430, pt410, found430, found410 = segment(frame,x_old, y_old,BL)
+            frame, top, pt430, pt410, found430, found410, mean = segment(frame,x_old, y_old,BL)
+            med.append(mean)
             if pt430[1]>=21 and pt410[1]>21 and pt430[1]<339 and pt410[0]<339 and pt430[0]>11 and pt410[0]>11 and pt430[0]<239 and pt410[0]<239 and found430==True and found410== True:
                 sats, hbmass, B=saturation(frame)
                 img, vol, imgB410, imgB430, imgR410, imgR430, mask410, mask430=net(B,frame[2:4], top)
@@ -474,7 +490,9 @@ def main_run(video):
                 # I430.append(np.nan)
                 # I410.append(np.nan)
         i=i+1
-    return imgs, saturations, MCV, x, hgb
+    medi=(savgol_filter(med, 100, 3))
+    gas=find_gas(med,medi)
+    return imgs, saturations, MCV, x, hgb, gas
 
 def view(video):
     # BL=getBL()
@@ -540,74 +558,79 @@ def write(video, name):
     vid.release()
 
 # #Chunk the video into N frame chunks for the CNN
-# #Chunk the video into N frame chunks for the CNN
-# def chunk(video, num):
-#     i=0
-#     stack=[]
-#     mod=len(video)%num
-#     length=(len(video)-mod)/num
-#     chunked=np.array_split(video, length)
-#     while i<length:
-#         j=0
-#         clip=[]
-#         frames = chunked[i]
-#         while j<num:
-#             clip.append((255*frames[j]).astype(np.uint8))
-#             j=j+1    
-#         stack.append(clip)    
-#         i=i+1
-#     return stack
-
-# #Save the chunk for CNN anaylsis
-# def save_stack(stack, name, num):
-#     # print(len(stack))
-#     i=0
-#     imgs=[]
-#     # vid = cv.VideoWriter(name, cv.VideoWriter_fourcc('M','J','P','G'), 10, (81, 81), True)
-#     # while i<19:
-#     while i<len(stack):
-#         img = cv.normalize(stack[i], None, alpha=0, beta=255, norm_type=cv.NORM_MINMAX).astype("uint8")
-        
-#         if np.max(img[:,:,0])>0 and np.max(img[:,:,1])>0 and np.max(img[:,:,2])>0 and np.min(img[:,:,0])==0 and np.min(img[:,:,1])==0 and np.min(img[:,:,2])==0:
-#         # img=cv.resize(norm, dsize=(100, 100), interpolation=cv.INTER_CUBIC).astype("uint8")
-#             imgs.append(img)
-#         i=i+1
-#     # print(len(imgs))
-#     if len(imgs)==len(stack):
-#         j=0
-#         vid = cv.VideoWriter(name, cv.VideoWriter_fourcc('M','J','P','G'), num, (81, 81), True)
-#         while j<len(imgs):
-#             vid.write(imgs[j])
-#             j=j+1
-#         vid.release() 
-
-# def partition(alist, indices):
-#     return [alist[i:j] for i, j in zip([0]+indices, indices+[None])]
-
-def CNN(imgs, model):
-    np_imgs=np.array(imgs)
-    pred=[]
+#Chunk the video into N frame chunks for the CNN
+def chunk(video, num):
     i=0
-    batchsize=32
-    for i in range(0, len(np_imgs), batchsize):
-        X_batch = np_imgs[i: i+batchsize]
-        X_batch=tf.convert_to_tensor(X_batch, dtype=tf.float32)
-        try:
-            predictions = model.predict(X_batch)
-            pred.append(predictions)
-        except:
-            pred.append(np.nan)
-            pass
+    stack=[]
+    mod=len(video)%num
+    length=(len(video)-mod)/num
+    chunked=np.array_split(video, length)
+    while i<length:
+        j=0
+        clip=[]
+        frames = chunked[i]
+        while j<num:
+            clip.append((255*frames[j]).astype(np.uint8))
+            j=j+1    
+        stack.append(clip)    
         i=i+1
-    predict=np.concatenate(pred)
-    return predict
+    return stack
 
+#Save the chunk for CNN anaylsis
+def save_stack(stack, name, num):
+    # print(len(stack))
+    i=0
+    imgs=[]
+    # vid = cv.VideoWriter(name, cv.VideoWriter_fourcc('M','J','P','G'), 10, (81, 81), True)
+    # while i<19:
+    while i<len(stack):
+        img = cv.normalize(stack[i], None, alpha=0, beta=255, norm_type=cv.NORM_MINMAX).astype("uint8")
+        
+        if np.max(img[:,:,0])>0 and np.max(img[:,:,1])>0 and np.max(img[:,:,2])>0 and np.min(img[:,:,0])==0 and np.min(img[:,:,1])==0 and np.min(img[:,:,2])==0:
+        # img=cv.resize(norm, dsize=(100, 100), interpolation=cv.INTER_CUBIC).astype("uint8")
+            imgs.append(img)
+        i=i+1
+    # print(len(imgs))
+    if len(imgs)==len(stack):
+        j=0
+        vid = cv.VideoWriter(name, cv.VideoWriter_fourcc('M','J','P','G'), num, (81, 81), True)
+        while j<len(imgs):
+            vid.write(imgs[j])
+            j=j+1
+        vid.release() 
+
+def partition(alist, indices):
+    return [alist[i:j] for i, j in zip([0]+indices, indices+[None])]
+
+def CNN(subset_paths,model): #Run the CNN and display the resutls
+    # new_model=keras.models.load_model('CNN/model_time_2.keras') #load the model
+    n_frames = 20
+    batch_size = 8
+
+    output_signature = (tf.TensorSpec(shape = (None, None, None, 3), dtype = tf.float32),
+                        tf.TensorSpec(shape = (), dtype = tf.int16))
+
+    tmp_ds = tf.data.Dataset.from_generator(FrameGenerator(subset_paths['tmp'], n_frames),
+                                            output_signature = output_signature,)
+
+    tmp_ds = tmp_ds.batch(batch_size)
+    predicted = model.predict(tmp_ds)
+    predicted = tf.concat(predicted, axis=0)
+    # predicted = tf.argmax(predicted, axis=1)
+    
+    
+    # ipyplot.plot_images(sorted_cells, sorted_preds,max_images=500, img_width=50)
+    return predicted  
+ 
 ###ANAYLSIS###
+
 
 def batch_analyze(file_path):
     cells = {}
     cell_paths=[]
-    model=keras.models.load_model('CNN/model_ResNet50_A01.h5', safe_mode=False) #load the model
+    subset_paths={'tmp': Path(r'CNN/tmp/')}
+    # model=keras.models.load_model('CNN/model_2025_QAC_track_2.h5', safe_mode=False) #load the model
+    model=keras.models.load_model("CNN/model_202601_2.keras")
     files = glob.glob(file_path, 
                     recursive = True)
     files=natsorted(files)
@@ -617,92 +640,44 @@ def batch_analyze(file_path):
         double=False
         with h5py.File(file, 'r') as hf:
             video = hf['data'][:]
-        imgs, saturations, MCV, x, MCH = main_run(video)
+        imgs, saturations, MCV, x, MCH, gas = main_run(video)
         x_df= pd.DataFrame(x)
         x_df=x_df.dropna()
         x_list=x_df[0].to_list()
         # double=double_step(x_list)
         if double==False:
             saturations=np.asarray(saturations)
-            preds=CNN(imgs,model)
-            ps = [vec[0] for vec in preds]
+            stack=chunk(imgs,20)
+            i=0
+            while i<len(stack):
+                if len(stack[i])==20:
+                    padded_num = str(i).rjust(3, '0')
+                    name='CNN/tmp/data/'+padded_num+'.avi'
+                    save_stack(stack[i],name, 20)
+                # else:
+                    #todo add place holder
+                i=i+1
+            preds=CNN(subset_paths,model)
+            np_preds=preds._numpy()
+            n_preds=np.asarray([i[1] for i in np_preds])
+            preds_interp = interp.interp1d(np.arange(n_preds.size),n_preds)
+            preds_resamp = preds_interp(np.linspace(0,n_preds.size-1,saturations.size))
+            
+            # preds=CNN(imgs,model)
+            # ps = [vec[1] for vec in preds]
+            # ps=np.asarray(MCV)
             MCV=np.asarray(MCV)
             df_name='df0_'+str(n)
             cell_paths.append(file)
-            dict = {'sat': saturations, 'MCV': MCV, 'MCH': MCH, 'pred': ps} 
+            dict = {'sat': saturations, 'MCV': MCV, 'MCH': MCH, 'pred': preds_resamp, 'gas': gas} 
             cells[df_name] = pd.DataFrame(dict)
+            files = glob.glob('CNN/tmp/data//*')
+            for f in files:
+                os.remove(f)
         n=n+1
     
     return cells, cell_paths
 
-def batch_image(file_path, dest_path):
-    cells = {}
-    cell_paths=[]
-    files = glob.glob(file_path, 
-                    recursive = True)
-    files=natsorted(files)
-    n=0
-    for file in files:
-        print(file)
-        name=(os.path.basename(file)[0:-3])
-        print(name)
-        double=False
-        with h5py.File(file, 'r') as hf:
-            video = hf['data'][:]
-        imgs, saturations, MCV, x, MCH = main_run(video)
-        x_df= pd.DataFrame(x)
-        x_df=x_df.dropna()
-        x_list=x_df[0].to_list()
-        # double=double_step(x_list)
-        if double==False:
-            cells=[]
-            i=0
-            # while i<len(imgs):
-            for img in imgs:
-                if img.size==19683 and MCH[i] < 5e-10 and MCH[i] > -0 and MCV[i]<200 and MCV[i] >20:
-                    cells.append(img)
-                i=i+1
-            j=0
-            while j<len(cells):
-                A = cells[j]
-                filename=dest_path+name+'_%d.png'%j
-                tf.keras.utils.save_img(filename, A)
-                j=j+1
-        n=n+1
-
-# def batch_video(file_path):
-#     cells = {}
-#     cell_paths=[]
-#     files = glob.glob(file_path, 
-#                     recursive = True)
-#     files=natsorted(files)
-#     n=0
-#     for file in files:
-#         print(file)
-#         name=(os.path.basename(file)[0:-3])
-#         print(name)
-#         double=False
-#         with h5py.File(file, 'r') as hf:
-#             video = hf['data'][:]
-#         imgs, saturations, MCV, x, MCH = main_run(video)
-#         x_df= pd.DataFrame(x)
-#         x_df=x_df.dropna()
-#         x_list=x_df[0].to_list()
-#         # double=double_step(x_list)
-#         if double==False:
-#             saturations=np.asarray(saturations)
-#             num=20
-#             stack=chunk(imgs,num)
-#             i=0
-#             while i<len(stack):
-#                 if len(stack[i])==num:
-#                     padded_num = str(i).rjust(3, '0')
-#                     fname='CNN/tmp/data/'+name+padded_num+'.avi'
-#                     save_stack(stack[i],fname, num)
-#                 # else:
-#                     #todo add place holder
-#                 i=i+1
-#         n=n+1
 
 def subsample_images(source_folder, destination_folder, sub_fraction):
     """
@@ -739,13 +714,8 @@ def find_step(ps):
     dary -= np.average(dary)
     step = np.hstack((np.ones(len(dary)), -1*np.ones(len(dary))))
     dary_step = np.convolve(dary, step, mode='valid')
-    step_indx = np.argmax(abs(dary_step))
-    if dary_step[step_indx]>150:
-        pos=step_indx +100
-    else:
-        pos=np.nan
-    return pos
-
+    step_indx = np.argmin(dary_step)
+    return step_indx
 def sat_data(cells, cell_paths,threshold):
     i=0
     cell_sats = []
@@ -753,6 +723,7 @@ def sat_data(cells, cell_paths,threshold):
     cell_mass=[]
     cell_conc=[]
     cell_preds=[]
+    chunks=[]
     while i<len(cells):
         pred=cells[list(cells)[i]]['pred']
         preds=np.stack( pred, axis=0 )
@@ -775,6 +746,8 @@ def sat_data(cells, cell_paths,threshold):
         cell_mass.append(df['MCH'].to_numpy())
         cell_conc.append(df['MCHC'].to_numpy())
         cell_preds.append(df['preds'].to_numpy())
+        gas=cells[list(cells)[i]]['gas']
+        chunks.append(gas_chunks(gas))
         i=i+1
     saturations_df= pd.DataFrame(cell_sats)
     # saturations_df.reset_index(drop=True, inplace=True)
@@ -799,18 +772,24 @@ def sat_data(cells, cell_paths,threshold):
 
     classified=[]
     pos=[]
-    for series_name, series in pred_df.items():
-        ps=np.array(series)
-        sickle=find_step(ps)
-        if sickle < 1100 and sickle > 500:
-            sickled=True
+    for series_name, series in pred_df.items(): 
+        A=np.ravel(np.array(series))
+        t=0.25
+        K=50
+        try:
+            sickle=np.flatnonzero(np.convolve(A<t, np.ones(K,dtype=int))==K)[0]-K+1
+        except Exception:  #raised if `y` is empty.
+            sickle = 0
+            pass
+        if sickle < 2100 and sickle > 1300:
+                sickled=True
         else:
             sickled=False
         classified.append(sickled)
         if sickle > 500:
             pos.append(sickle)
         else:
-            pos.append(np.nan)
+            pos.append(len(A))
     class_df= pd.DataFrame(classified)
     class_df=class_df.T
     class_df.columns = cell_paths
@@ -819,7 +798,11 @@ def sat_data(cells, cell_paths,threshold):
     pos_df=pos_df.T
     pos_df.columns = cell_paths
 
-    return saturations_df, vols_df, mass_df, conc_df, pred_df, class_df, pos_df
+    gas_df= pd.DataFrame(chunks)
+    gas_df=gas_df.T
+    gas_df.columns = cell_paths
+
+    return saturations_df, vols_df, mass_df, conc_df, pred_df, class_df, pos_df, gas_df
 
 def scale_data(df, size):
     r = pd.RangeIndex(0, size+3, 1)
@@ -851,14 +834,18 @@ def filter(sat_df):
     filtd=interpolation.zoom(filt,z)
     return filtd    
 
-def calibrate(sat_df):
+def calibrate(sat_df, gas_df):
     sat_cal=pd.DataFrame()
     for column in sat_df:
+        oxy_start=int((gas_df[column][1][0]+gas_df[column][1][1])/2)+100
+        oxy_end=int((gas_df[column][2][0]+gas_df[column][2][1])/2)-50
+        deoxy_start=int((gas_df[column][5][0]+gas_df[column][5][1])/2)+100
+        deoxy_end=len(sat_df)-10
         sat_cal[column]=(sat_df[column])
-        (sat_cal[column])=((sat_cal[column])-np.nanmean(sat_cal[column][-400:-100]))/(np.nanmean(sat_cal[column][100:400])-np.nanmean(sat_cal[column][-400:-100]))   
+        (sat_cal[column])=((sat_cal[column])-(np.nanmedian(sat_cal[column][deoxy_start:deoxy_end])))/(np.nanmean(sat_cal[column][oxy_start:oxy_end])-(np.nanmedian(sat_cal[column][deoxy_start:deoxy_end])))   
     return sat_cal
 
-def plot_sat_data(sats, sig, number_of_subplots, number_of_columns):
+def plot_sat_data(sats, gas, sig, number_of_subplots, number_of_columns):
     total = number_of_subplots
     cols = number_of_columns
     rows = total // cols
@@ -869,73 +856,82 @@ def plot_sat_data(sats, sig, number_of_subplots, number_of_columns):
     fig.subplots_adjust(hspace = .5, wspace=.001)
     axs = axs.ravel()
     i=0
+    clip_sat=np.empty(sats.shape)
     path=[]
     taus=[]
     sat_fin=[]
     sat_start=[]
     start=[]
     sat_drop=[]
+    p50_sats=[]
     for series_name, series in sats.items():
-        y=np.asarray(series[100:-700])
+        p50_start=20
+        p50_end=int((gas[series_name][0][0]+gas[series_name][0][1])/2)
+        tstart=int((gas[series_name][2][0]+gas[series_name][2][1])/2)
+        tend=int((gas[series_name][4][0]+gas[series_name][4][1])/2)
+        y=np.asarray(series[tstart:tend])
         ys=y[~np.isnan(y)]
+        yf=(np.asarray(series[p50_start:p50_end]))
+        yfs=yf[~np.isnan(yf)]
         xs=np.linspace(0, (2*len(ys)/333),len(ys))
+        if len(ys)>0:
+            if sig==True:
+                try:
+                    p0 = [0.1, min(ys), max(ys),2]
+                    popt,pcov = curve_fit(piecewise_exponential, xs, ys,p0, method='dogbox')
+                    x0, P, Yo, k = popt
+                    sampleRate = 1 # Hz
+                    tauSec = (1 / k) / sampleRate
+                    tauS='{:.3}'.format(tauSec)
+                    ssat='{:.3}'.format(P)
+                    path.append(series_name)
+                    taus.append(tauSec)
+                    sat_fin.append(P)
+                    sat_start.append(Yo)
+                    start.append(x0)
+                    sat_drop.append(Yo-P)
+                    p50_sats.append(np.median(yfs[p50_start:p50_end]))
 
-        if sig==True:
-            try:
-                p0 = [2.5, min(ys), max(ys),2]
-                popt,pcov = curve_fit(piecewise_exponential, xs, ys,p0, method='dogbox')
-                x0, P, Yo, k = popt
-                sampleRate = 167 # Hz
-                tauSec = (1 / k) / sampleRate
-                tauS='{:.3}'.format(tauSec)
-                path.append(series_name)
-                taus.append(tauSec)
-                sat_fin.append(P)
-                sat_start.append(Yo)
-                start.append(x0)
-                sat_drop.append(Yo-P)
 
-
-                # determine quality of the fit
-                squaredDiffs = np.square(ys - piecewise_exponential(xs,x0, P, Yo, k ))
-                squaredDiffsFromMean = np.square(ys - np.mean(ys))
-                rSquared = 1 - np.sum(squaredDiffs) / np.sum(squaredDiffsFromMean)
-                if rSquared>0.7:
-                    rsq='{:.3}'.format(rSquared)
+                    # determine quality of the fit
+                    squaredDiffs = np.square(ys - piecewise_exponential(xs,x0, P, Yo, k ))
+                    squaredDiffsFromMean = np.square(ys - np.mean(ys))
+                    rSquared = 1 - np.sum(squaredDiffs) / np.sum(squaredDiffsFromMean)
+                    if rSquared>0.7:
+                        rsq='{:.3}'.format(rSquared)
+                        axs[i].plot(xs, ys, '.', label="data")
+                        axs[i].plot(xs, piecewise_exponential(xs,x0, P, Yo, k ), '--', label="fitted")
+                        axs[i].set_ylim([-0.1, 1.1])
+                        axs[i].text(0.5,0.7,f"R² = {rsq}" , fontsize=10)
+                        axs[i].text(0.5,0.6,f"tau = {tauS}" , fontsize=10)
+                        axs[i].text(0.5,0.5,f"sat = {ssat}" , fontsize=10)
+                    else:
+                            pass
+                except RuntimeError:
+                    print(series_name)
+                    print("Error - curve_fit failed")
                     axs[i].plot(xs, ys, '.', label="data")
-                    axs[i].plot(xs, piecewise_exponential(xs,x0, P, Yo, k ), '--', label="fitted")
-                    axs[i].set_ylim([-0.1, 1.1])
-                    axs[i].text(1,0.7,f"R² = {rsq}" , fontsize=10)
-                    axs[i].text(1,0.6,f"tau = {tauS}" , fontsize=10)
-                else:
-                    pass
-            except RuntimeError:
-                print("Error - curve_fit failed")
-                axs[i].plot(xs, ys, '.', label="data")
-                axs[i].set_ylim([0, 1])
+                    axs[i].set_ylim([0, 1])
+                    path.append(series_name)
+                    taus.append(np.nan)
+                    sat_fin.append(np.nan)
+                    sat_start.append(np.nan)
+                    start.append(np.nan)
+                    sat_drop.append(np.nan)
+                    p50_sats.append(np.nan)
         else:
-            try:
-                sat_fin.append(np.nanmean(y))
-                p1 = [-0.01,00]
-                popt,pcov = curve_fit(linear, xs, ys,p1, method='dogbox')
-                m, b = popt
-                slp='{:.3e}'.format(m)
-                squaredDiffs = np.square(ys - linear(xs,m,b))
-                squaredDiffsFromMean = np.square(ys - np.mean(ys))
-                rSquared = 1 - np.sum(squaredDiffs) / np.sum(squaredDiffsFromMean)
-                rsq='{:.3}'.format(rSquared)
-                axs[i].plot(xs, ys, '-', label="data")
-                # axs[i].plot(xs, linear(xs,m,b), '--', label="fitted")
-                axs[i].set_ylim([-0.2, 1.1])
-                # axs[i].text(3,0.7,f"R² = {rsq}" , fontsize=10)
-                # axs[i].text(3,0.6,f"slope = {slp}" , fontsize=10)
-            except RuntimeError:
-                print("Error - curve_fit failed")
-                pass
+            pass
+        pad_amount=len(clip_sat)-len(y)
+        cell_sats=np.pad(y,(0,pad_amount),constant_values=np.nan)
+        clip_sat[:,i]=cell_sats.T
+        # print(clip_sat)
         i=i+1
-    d = {'name': path, 'tau': taus,'start': start, 'sat_start': sat_start, 'sat_fin': sat_fin, 'sat_drop': sat_drop}
-    # tau_df = pd.DataFrame(data=d)
-    return d
+    d = {'name': path, 'tau': taus,'start': start, 'sat_start': sat_start, 'sat_fin': sat_fin, 'sat_drop': sat_drop, 'p50': p50_sats}
+    nan_mask = np.all(np.isnan(clip_sat), axis=1)
+    clip_sat_clean = clip_sat[~nan_mask]
+    raw_saturations=pd.DataFrame(clip_sat_clean)
+    raw_saturations.columns=sats.columns
+    return d, raw_saturations
 
 def save(name, imgs):
     #track_vids/20250313_MGH2118/4/vids/20250313_MGH2118_4_3.h5
