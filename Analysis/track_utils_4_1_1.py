@@ -208,9 +208,9 @@ def find_cell_x(frame, pt_old):
 def find_gas(current_frame, medi):
 
     hp = medi-current_frame 
-    gas = hp>2
-    
-    return gas 
+    gas = hp>1.5
+    gas_d = binary_dilation(gas, structure=[1,1,1,1,1])
+    return gas_d
 
 def gas_chunks(gasses):
     chunks = []
@@ -360,21 +360,21 @@ def center(cell, mask): # Takes in an image of the cell and the binary mask fo t
 
 def volume(cellR, mask, top):
     vol=np.nan
-    channel=8
+    channel=8.4
     parea=(6.9/20)**2; 
-    cell=(cellR*mask)/255
+    # kernel=np.ones((5,5),np.uint8)
+    # opening = cv.dilate(mask, kernel)
     back=(cellR*(255-mask))/255
     back[back > top-50] = 0
     cellR[back > top-50] = 0
     means = back[back!=0].mean()
     transmission = means/top
-    cell=cell/means
+    cell=cellR/means
     cell[cell <= 1] = 1
     alf = -np.log(transmission)/channel
     tcell=np.log(cell)/alf
-    tcell[tcell <= 0] = 0
-    vol=((np.sum(np.sum(tcell)))*parea)/2
-
+    tcell[tcell <= 0.2] = 0
+    vol=(np.sum(np.sum(tcell)))*parea/4
     return vol
 
 def net(B, R,top):
@@ -396,7 +396,6 @@ def net(B, R,top):
 
     imgR430=R430
     imgR410=R410
-    
 
     imgB430p, masks430, mask430=center(imgB430, mask430)
     imgB410p, masks410, mask410=center(imgB410, mask410)
@@ -869,7 +868,7 @@ def plot_sat_data(sats, gas, sig, number_of_subplots, number_of_columns):
         p50_end=int((gas[series_name][0][0]+gas[series_name][0][1])/2)
         tstart=int((gas[series_name][2][0]+gas[series_name][2][1])/2)
         tend=int((gas[series_name][4][0]+gas[series_name][4][1])/2)
-        y=np.asarray(series[tstart:tend])
+        y=np.asarray(series[tstart-20:tend])
         ys=y[~np.isnan(y)]
         yf=(np.asarray(series[p50_start:p50_end]))
         yfs=yf[~np.isnan(yf)]
