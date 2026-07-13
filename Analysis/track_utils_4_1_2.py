@@ -185,7 +185,7 @@ def find_cell_x(frame, pt_old):
     found=True
     img=frame.astype('uint8')
     blur = 255-cv.GaussianBlur(img,(15,15),0)
-    threshold = np.max(blur)*0.95
+    threshold = np.max(blur)*0.98
     _, binary = cv.threshold(blur, threshold, 255, cv.THRESH_BINARY) 
 # Find contours
     contours, _ = cv.findContours(binary, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
@@ -200,7 +200,7 @@ def find_cell_x(frame, pt_old):
     elif len(pts)==1:
         pt=pts[0]
     else:
-        pt[pt_old]
+        pt=pt_old
         found=False
     ptx=pt[0]; pty=pt[1]
     return ptx, pty, found 
@@ -363,7 +363,7 @@ def volume(cellR, mask, top):
     channel=8.4
     parea=(6.9/20)**2; 
     # kernel=np.ones((5,5),np.uint8)
-    # opening = cv.dilate(mask, kernel)
+    # mask = cv.dilate(mask, kernel)
     back=(cellR*(255-mask))/255
     back[back > top-50] = 0
     cellR[back > top-50] = 0
@@ -373,7 +373,7 @@ def volume(cellR, mask, top):
     cell[cell <= 1] = 1
     alf = -np.log(transmission)/channel
     tcell=np.log(cell)/alf
-    tcell[tcell <= 0.2] = 0
+    # tcell[tcell <= 0.2] = 0
     vol=(np.sum(np.sum(tcell)))*parea/4
     return vol
 
@@ -462,7 +462,7 @@ def main_run(video):
             y_old=np.mean(y[-9:])
             frame, top, pt430, pt410, found430, found410, mean = segment(frame,x_old, y_old,BL)
             med.append(mean)
-            if pt430[1]>=21 and pt410[1]>21 and pt430[1]<339 and pt410[0]<339 and pt430[0]>11 and pt410[0]>11 and pt430[0]<239 and pt410[0]<239 and found430==True and found410== True:
+            if pt430[1]>=21 and pt410[1]>21 and pt430[1]<339 and pt410[1]<339 and pt430[0]>11 and pt410[0]>11 and pt430[0]<249 and pt410[0]<249 and found430==True and found410== True:
                 sats, hbmass, B=saturation(frame)
                 img, vol, imgB410, imgB430, imgR410, imgR430, mask410, mask430=net(B,frame[2:4], top)
                 if img.size==19683 and hbmass < 5e-10 and hbmass > -0 and vol <300 and vol >0:
@@ -735,7 +735,7 @@ def sat_data(cells, cell_paths,threshold):
         MCHC=(MCHs/MCVs)*(10**14)
         sat[(sat > 1) | (sat < -1)] = np.nan
         MCVs[(MCVs > 200) | (MCVs < 0)] = np.nan
-        MCHs[(MCHs > 5e-10) | (MCHs < -0)] = np.nan
+        MCHs[(MCHs > 8e-11) | (MCHs < -0)] = np.nan
         MCHs=MCHs*1e12
         d = {'sat': sat, 'MCV': MCVs, 'MCH': MCHs, 'MCHC': MCHC, 'preds': preds}
         df = pd.DataFrame(data=d)
