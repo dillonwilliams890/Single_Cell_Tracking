@@ -707,14 +707,20 @@ def subsample_images(source_folder, destination_folder, sub_fraction):
         destination_path = os.path.join(destination_folder, filename)
         shutil.copy(source_path, destination_path)
 
-def find_step(ps):
-    y=np.asarray(ps)
-    dary=y[~np.isnan(y)]
-    dary -= np.average(dary)
-    step = np.hstack((np.ones(len(dary)), -1*np.ones(len(dary))))
-    dary_step = np.convolve(dary, step, mode='valid')
-    step_indx = np.argmin(dary_step)
-    return step_indx
+def detect_sickle(arr: np.ndarray, threshold: float = 0.5) -> int | None:
+
+  arr = np.asarray(arr)
+  if arr.size == 0:
+    return None
+  above_or_equal = np.flatnonzero(arr >= threshold)
+  if above_or_equal.size == 0:
+    return 0
+  first_below_idx = int(above_or_equal[-1] + 1)
+  if first_below_idx >= arr.size:
+    return None
+  
+  return first_below_idx
+
 def sat_data(cells, cell_paths,threshold):
     i=0
     cell_sats = []
@@ -769,18 +775,23 @@ def sat_data(cells, cell_paths,threshold):
     pred_df=pred_df.T
     pred_df.columns = cell_paths
 
+    gas_df= pd.DataFrame(chunks)
+    gas_df=gas_df.T
+    gas_df.columns = cell_paths
+
     classified=[]
     pos=[]
-    for series_name, series in pred_df.items(): 
+    pred_df_roll=pred_df.rolling(window=200).mean() 
+    for series_name, series in pred_df_roll.items(): 
+        start=(gas_df[series_name][2][0])
+        end=(gas_df[series_name][4][0])
         A=np.ravel(np.array(series))
-        t=0.25
-        K=50
         try:
-            sickle=np.flatnonzero(np.convolve(A<t, np.ones(K,dtype=int))==K)[0]-K+1
+            sickle=detect_sickle(A)
         except Exception:  #raised if `y` is empty.
             sickle = 0
             pass
-        if sickle < 2100 and sickle > 1300:
+        if sickle < end and sickle > start:
                 sickled=True
         else:
             sickled=False
@@ -796,10 +807,6 @@ def sat_data(cells, cell_paths,threshold):
     pos_df= pd.DataFrame(pos)
     pos_df=pos_df.T
     pos_df.columns = cell_paths
-
-    gas_df= pd.DataFrame(chunks)
-    gas_df=gas_df.T
-    gas_df.columns = cell_paths
 
     return saturations_df, vols_df, mass_df, conc_df, pred_df, class_df, pos_df, gas_df
 
